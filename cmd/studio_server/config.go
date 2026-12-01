@@ -40,11 +40,26 @@ type Config struct {
 	// IntegrationReconcileInterval overrides the default 30m reconcile cadence.
 	IntegrationReconcileInterval string `json:"integration_reconcile_interval" envconfig:"INTEGRATION_RECONCILE_INTERVAL"`
 	RegisteredAt                 string `json:"registered_at,omitempty"`
+
+	// S3 / Cloudflare R2 backing store for object_storage projects
+	S3Endpoint        string `json:"s3_endpoint" envconfig:"S3_ENDPOINT"`
+	S3Region          string `json:"s3_region" envconfig:"S3_REGION"`
+	S3Bucket          string `json:"s3_bucket" envconfig:"S3_BUCKET"`
+	S3AccessKeyID     string `json:"s3_access_key_id" envconfig:"S3_ACCESS_KEY_ID"`
+	S3SecretAccessKey string `json:"s3_secret_access_key" envconfig:"S3_SECRET_ACCESS_KEY"`
+	S3ForcePathStyle  bool   `json:"s3_force_path_style" envconfig:"S3_FORCE_PATH_STYLE"`
+
+	// Stairway integration & auth lockdown
+	StairwayBridgeSecret string `json:"-" envconfig:"STAIRWAY_BRIDGE_SECRET"`
+	AllowPublicRegister  bool   `json:"allow_public_register" envconfig:"ALLOW_PUBLIC_REGISTER"`
+	DisableDefaultAdmin  bool   `json:"disable_default_admin" envconfig:"DISABLE_DEFAULT_ADMIN"`
 }
 
 var CONFIG Config = Config{
-	Private:       true,
-	WindowsUIMode: WindowsUIModeConsole,
+	Private:          true,
+	WindowsUIMode:    WindowsUIModeConsole,
+	S3Region:         "auto",
+	S3ForcePathStyle: true,
 }
 
 const (

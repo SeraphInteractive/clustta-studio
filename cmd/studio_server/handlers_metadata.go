@@ -55,7 +55,7 @@ func PatchAssetsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	out, e := metadata_service.ApplyAssets(tx, id, req)
+	out, e := metadata_service.ApplyAssetsWithPolicy(tx, id, req, loadUserPolicy(id))
 	if e != nil {
 		writeMutationError(w, e)
 		return
@@ -84,7 +84,7 @@ func PatchCollectionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	out, e := metadata_service.ApplyCollections(tx, id, req)
+	out, e := metadata_service.ApplyCollectionsWithPolicy(tx, id, req, loadUserPolicy(id))
 	if e != nil {
 		writeMutationError(w, e)
 		return

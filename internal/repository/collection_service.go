@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
 	"clustta/internal/base_service"
 	"clustta/internal/error_service"
 	"clustta/internal/repository/models"
+	"clustta/internal/repository/policy"
 	"clustta/internal/utils"
 
 	"github.com/jmoiron/sqlx"
@@ -485,21 +485,9 @@ func GetCollectionByPath(tx *sqlx.Tx, collectionPath string) (models.Collection,
 }
 
 func GetOrCreateCollection(tx *sqlx.Tx, collectionPath string) (models.Collection, []models.Collection, error) {
-	parts := strings.Split(collectionPath, "/")
-	var collectionPaths []string
-	var current string
-
-	if collectionPath == "" {
+	trimmed := strings.Trim(collectionPath, "/")
+	if trimmed == "" {
 		return models.Collection{}, []models.Collection{}, nil
-	}
-
-	for _, part := range parts {
-		if current == "" {
-			current = part
-		} else {
-			current = path.Join(current, part)
-		}
-		collectionPaths = append(collectionPaths, current)
 	}
 
 	collectionType, err := GetCollectionTypeByName(tx, "generic")
@@ -509,14 +497,21 @@ func GetOrCreateCollection(tx *sqlx.Tx, collectionPath string) (models.Collectio
 
 	newCollections := []models.Collection{}
 	prevCollection := models.Collection{}
-	for _, curentCollectionPath := range collectionPaths {
-		collection, err := GetCollectionByPath(tx, curentCollectionPath)
+	for _, part := range strings.Split(trimmed, "/") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		// match by (name, parent_id) so existing parent folders match regardless of slash normalization
+		collection, err := GetCollectionByName(tx, part, prevCollection.Id)
 		if err == nil {
 			prevCollection = collection
 			continue
 		}
-		collectionName := filepath.Base(curentCollectionPath)
-		collection, err = CreateCollection(tx, "", collectionName, "", collectionType.Id, prevCollection.Id, "", false)
+		if !errors.Is(err, error_service.ErrCollectionNotFound) {
+			return models.Collection{}, newCollections, err
+		}
+		collection, err = CreateCollection(tx, "", part, "", collectionType.Id, prevCollection.Id, "", false)
 		if err != nil {
 			return collection, newCollections, err
 		}
@@ -765,6 +760,10 @@ func getAssetCollections(asset models.Asset, allCollections []models.Collection)
 }
 
 func GetUserCollections(tx *sqlx.Tx, userAssetInfos []models.Asset, userId string) ([]models.Collection, error) {
+	return GetUserCollectionsWithPolicy(tx, userAssetInfos, userId, policy.UserPolicy{UserId: userId, Enforced: false})
+}
+
+func GetUserCollectionsWithPolicy(tx *sqlx.Tx, userAssetInfos []models.Asset, userId string, pol policy.UserPolicy) ([]models.Collection, error) {
 	// Get all assigned collections for the user
 	assignedCollectionsIds := []string{}
 	query := "select collection_id from collection_assignee where assignee_id = ?"
@@ -775,13 +774,13 @@ func GetUserCollections(tx *sqlx.Tx, userAssetInfos []models.Asset, userId strin
 
 	sharedCollections := []string{}
 	query = "select id from collection where is_shared = 1"
-	err = tx.Select(&sharedCollections, query, userId)
+	err = tx.Select(&sharedCollections, query)
 	if err != nil {
 		return nil, err
 	}
 
 	allCollectionInfo := []models.Collection{}
-	query = `SELECT id, parent_id FROM collection WHERE trashed = 0`
+	query = `SELECT id, parent_id, collection_path, is_shared FROM collection WHERE trashed = 0`
 	err = tx.Select(&allCollectionInfo, query)
 	if err != nil {
 		return nil, err
@@ -817,6 +816,16 @@ func GetUserCollections(tx *sqlx.Tx, userAssetInfos []models.Asset, userId strin
 	}
 	for _, collectionId := range userAssetCollectionsIds {
 		userCollectionsIds[collectionId] = struct{}{}
+	}
+	if pol.Enforced && pol.BrowseDepartment {
+		for _, c := range allCollectionInfo {
+			if pol.CanBrowseCollection(c.CollectionPath, c.IsShared) {
+				userCollectionsIds[c.Id] = struct{}{}
+				for _, parent := range getCollectionParents(c.Id, allCollectionInfo) {
+					userCollectionsIds[parent] = struct{}{}
+				}
+			}
+		}
 	}
 
 	collectionsIds := make([]string, 0, len(userCollectionsIds))

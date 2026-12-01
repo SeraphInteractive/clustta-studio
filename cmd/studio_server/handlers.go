@@ -6,6 +6,7 @@ import (
 	"clustta/internal/compatibility"
 	"clustta/internal/metadata_service"
 	"clustta/internal/repository"
+	"clustta/internal/repository/models"
 	"clustta/internal/repository/repositorypb"
 	"clustta/internal/repository/sync_service"
 	"clustta/internal/utils"
@@ -1092,7 +1093,7 @@ func GetDataHandler(
 		http.Error(w, "user not in project", http.StatusForbidden)
 		return
 	}
-	userData, err := sync_service.LoadUserDataPb(tx, user.Id)
+	userData, err := sync_service.LoadUserDataPbWithPolicy(tx, user.Id, loadUserPolicy(user.Id))
 	if err != nil {
 		log.Printf("Request error: %v", err)
 		http.Error(w, "Internal server error", 500)
@@ -1240,7 +1241,7 @@ func PostDataHandler(
 		return
 	}
 
-	if err := sync_service.AuthorizeProjectDataWrite(tx, authUser.Id, false, requestData); err != nil {
+	if err := sync_service.AuthorizeProjectDataWriteWithPolicy(tx, authUser.Id, false, requestData, loadUserPolicy(authUser.Id)); err != nil {
 		log.Printf("AUDIT: user=%s action=sync_denied project=%s reason=%v", authUser.Id, project, err)
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
@@ -1353,7 +1354,7 @@ func UpdateStatusHandler(w http.ResponseWriter, r *http.Request) {
 		request.Assets = append(request.Assets, metadata_service.AssetPatch{Id: item.AssetId, StatusId: &statusId})
 		results = append(results, statusResult{AssetId: item.AssetId, StatusId: item.StatusId, Status: "updated"})
 	}
-	if _, err = metadata_service.ApplyAssets(tx, authUser.Id, request); err != nil {
+	if _, err = metadata_service.ApplyAssetsWithPolicy(tx, authUser.Id, request, loadUserPolicy(authUser.Id)); err != nil {
 		writeMutationError(w, err)
 		return
 	}
@@ -1368,19 +1369,71 @@ func UpdateStatusHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(results)
 }
 
-func GetChunksHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := getAuthUser(r); !ok {
+func requireProjectMember(w http.ResponseWriter, r *http.Request) (string, string, UserInfo, bool) {
+	user, ok := getAuthUser(r)
+	if !ok {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
+		return "", "", UserInfo{}, false
 	}
 	project := r.PathValue("project")
 	projectPath, pathErr := safeProjectPath(CONFIG.ProjectsDir, project)
 	if pathErr != nil {
 		http.Error(w, "Invalid project name", http.StatusBadRequest)
-		return
+		return "", "", UserInfo{}, false
 	}
 	if !utils.FileExists(projectPath) {
 		http.Error(w, "Project Not Found", 400)
+		return "", "", UserInfo{}, false
+	}
+	userInProject, err := repository.UserInProject(projectPath, user.Id)
+	if err != nil {
+		log.Printf("Request error: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return "", "", UserInfo{}, false
+	}
+	if !userInProject {
+		http.Error(w, "user not in project", http.StatusForbidden)
+		return "", "", UserInfo{}, false
+	}
+	return project, projectPath, user, true
+}
+
+func requireProjectRoleCapability(w http.ResponseWriter, projectPath, userId string, allowed func(models.Role) bool, deniedMsg string) bool {
+	db, err := utils.OpenDb(projectPath)
+	if err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return false
+	}
+	defer db.Close()
+	tx, err := db.Beginx()
+	if err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return false
+	}
+	defer tx.Rollback()
+	u, err := repository.GetUser(tx, userId)
+	if err != nil {
+		http.Error(w, "user not in project", http.StatusForbidden)
+		return false
+	}
+	role, err := repository.GetRole(tx, u.RoleId)
+	if err != nil {
+		http.Error(w, "role lookup failed", http.StatusForbidden)
+		return false
+	}
+	if !allowed(role) {
+		http.Error(w, deniedMsg, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func GetChunksHandler(w http.ResponseWriter, r *http.Request) {
+	_, projectPath, user, ok := requireProjectMember(w, r)
+	if !ok {
+		return
+	}
+	if !requireProjectRoleCapability(w, projectPath, user.Id, func(role models.Role) bool { return role.PullChunk }, "download not allowed") {
 		return
 	}
 
@@ -1436,24 +1489,16 @@ func GetChunksHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func StreamChunksHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := getAuthUser(r); !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	project, projectPath, user, ok := requireProjectMember(w, r)
+	if !ok {
+		return
+	}
+	if !requireProjectRoleCapability(w, projectPath, user.Id, func(role models.Role) bool { return role.PullChunk }, "download not allowed") {
 		return
 	}
 	rc := http.NewResponseController(w)
 	if err := rc.SetWriteDeadline(time.Time{}); err != nil {
 		log.Printf("Stream chunks: failed to clear write deadline: %v", err)
-	}
-
-	project := r.PathValue("project")
-	projectPath, pathErr := safeProjectPath(CONFIG.ProjectsDir, project)
-	if pathErr != nil {
-		http.Error(w, "Invalid project name", http.StatusBadRequest)
-		return
-	}
-	if !utils.FileExists(projectPath) {
-		http.Error(w, "Project Not Found", 400)
-		return
 	}
 
 	dbConn, err := utils.OpenDb(projectPath)
@@ -1528,18 +1573,11 @@ func StreamChunksHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func PostChunksHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := getAuthUser(r); !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	_, projectPath, user, ok := requireProjectMember(w, r)
+	if !ok {
 		return
 	}
-	project := r.PathValue("project")
-	projectPath, pathErr := safeProjectPath(CONFIG.ProjectsDir, project)
-	if pathErr != nil {
-		http.Error(w, "Invalid project name", http.StatusBadRequest)
-		return
-	}
-	if !utils.FileExists(projectPath) {
-		http.Error(w, "Project Not Found", 400)
+	if !requireProjectRoleCapability(w, projectPath, user.Id, func(role models.Role) bool { return role.CreateCheckpoint || role.CreateAsset || role.UpdateAsset }, "upload not allowed") {
 		return
 	}
 
@@ -1570,18 +1608,8 @@ func PostChunksHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func ChunksMissingHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := getAuthUser(r); !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-	project := r.PathValue("project")
-	projectPath, pathErr := safeProjectPath(CONFIG.ProjectsDir, project)
-	if pathErr != nil {
-		http.Error(w, "Invalid project name", http.StatusBadRequest)
-		return
-	}
-	if !utils.FileExists(projectPath) {
-		http.Error(w, "Project Not Found", 400)
+	_, projectPath, _, ok := requireProjectMember(w, r)
+	if !ok {
 		return
 	}
 
@@ -1628,14 +1656,8 @@ func ChunksMissingHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func GetChunksInfoHandler(w http.ResponseWriter, r *http.Request) {
-	project := r.PathValue("project")
-	projectPath, pathErr := safeProjectPath(CONFIG.ProjectsDir, project)
-	if pathErr != nil {
-		http.Error(w, "Invalid project name", http.StatusBadRequest)
-		return
-	}
-	if !utils.FileExists(projectPath) {
-		http.Error(w, "Project Not Found", 400)
+	_, projectPath, _, ok := requireProjectMember(w, r)
+	if !ok {
 		return
 	}
 

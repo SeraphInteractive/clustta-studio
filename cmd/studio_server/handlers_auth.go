@@ -50,6 +50,10 @@ type UserInfo struct {
 
 // RegisterUserHandler handles user registration for the studio server
 func RegisterUserHandler(w http.ResponseWriter, r *http.Request) {
+	if !CONFIG.AllowPublicRegister {
+		SendErrorResponse(w, "Registration is managed via Project Stairway", http.StatusForbidden)
+		return
+	}
 	var data map[string]interface{}
 	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
 		SendErrorResponse(w, "Invalid request body", http.StatusBadRequest)
@@ -239,6 +243,14 @@ func LoginUserHandler(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Error during authentication: %v", err)
 		SendErrorResponse(w, "Error during authentication", http.StatusInternalServerError)
 		return
+	}
+	if !authenticated {
+		if lookedUp, lookupErr := user_service.GetUserByUsernameOrEmail(tx, emailOrUsername); lookupErr == nil && lookedUp.Active {
+			if ok, tokenErr := consumeConnectToken(tx, lookedUp.Id, password); tokenErr == nil && ok {
+				authUser = lookedUp
+				authenticated = true
+			}
+		}
 	}
 
 	if !authenticated || !authUser.Active {

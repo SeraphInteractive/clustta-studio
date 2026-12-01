@@ -65,3 +65,22 @@ CREATE TABLE IF NOT EXISTS studio_integration_config (
     UNIQUE (studio_id, integration_id)
 );
 CREATE INDEX IF NOT EXISTS idx_studio_integration_config_studio ON studio_integration_config(studio_id);
+
+CREATE TABLE IF NOT EXISTS connect_token (
+    id TEXT PRIMARY KEY NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_connect_token_user ON connect_token(user_id);
+
+CREATE TABLE IF NOT EXISTS stairway_user_scope (
+    user_id TEXT PRIMARY KEY NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+    departments_json TEXT NOT NULL DEFAULT '[]',
+    all_departments BOOLEAN NOT NULL DEFAULT 0,
+    browse_department BOOLEAN NOT NULL DEFAULT 0,
+    soft_lock_exempt BOOLEAN NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);

@@ -3,7 +3,9 @@ package sync_service
 import (
 	"clustta/internal/repository"
 	"clustta/internal/repository/models"
+	"clustta/internal/repository/policy"
 	"fmt"
+	"strings"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -32,6 +34,10 @@ func deny(entity, op, id string) error {
 // If bypass is true (project owner or studio admin) all checks are skipped.
 // On the first violation the function returns a *PermissionError; otherwise nil.
 func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, data ProjectData) error {
+	return AuthorizeProjectDataWriteWithPolicy(tx, callerUserId, bypass, data, policy.UserPolicy{UserId: callerUserId, Enforced: false})
+}
+
+func AuthorizeProjectDataWriteWithPolicy(tx *sqlx.Tx, callerUserId string, bypass bool, data ProjectData, pol policy.UserPolicy) error {
 	if bypass {
 		return nil
 	}
@@ -45,6 +51,9 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 		return deny("project", "access", callerUserId)
 	}
 	isAdmin := role.Name == "admin"
+	if pol.UserId == "" {
+		pol.UserId = callerUserId
+	}
 
 	// Build local indexes once for diff classification
 	localCollections, err := repository.GetSimpleCollections(tx)
@@ -55,6 +64,43 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 	for _, c := range localCollections {
 		collectionsById[c.Id] = c
 	}
+	mergedCols := make(map[string]models.Collection, len(localCollections)+len(data.Collections))
+	for id, c := range collectionsById {
+		mergedCols[id] = c
+	}
+	for _, c := range data.Collections {
+		mergedCols[c.Id] = c
+	}
+	var resolveCollectionPath func(id string, depth int) string
+	resolveCollectionPath = func(id string, depth int) string {
+		if id == "" || depth > 20 {
+			return ""
+		}
+		c, ok := mergedCols[id]
+		if !ok {
+			return ""
+		}
+		if c.CollectionPath != "" {
+			return c.CollectionPath
+		}
+		parentPath := resolveCollectionPath(c.ParentId, depth+1)
+		if parentPath == "" {
+			return "/" + strings.TrimSpace(c.Name) + "/"
+		}
+		return parentPath + strings.TrimSpace(c.Name) + "/"
+	}
+
+	assetTypes, err := repository.GetAssetTypes(tx)
+	if err != nil {
+		return err
+	}
+	assetTypeNames := make(map[string]string, len(assetTypes)+len(data.AssetTypes))
+	for _, at := range assetTypes {
+		assetTypeNames[at.Id] = at.Name
+	}
+	for _, at := range data.AssetTypes {
+		assetTypeNames[at.Id] = at.Name
+	}
 
 	localAssets, err := repository.GetSimpleAssets(tx)
 	if err != nil {
@@ -63,6 +109,13 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 	assetsById := make(map[string]models.Asset, len(localAssets))
 	for _, a := range localAssets {
 		assetsById[a.Id] = a
+	}
+	mergedAssets := make(map[string]models.Asset, len(localAssets)+len(data.Assets))
+	for id, a := range assetsById {
+		mergedAssets[id] = a
+	}
+	for _, a := range data.Assets {
+		mergedAssets[a.Id] = a
 	}
 
 	localCheckpoints, err := repository.GetSimpleCheckpoints(tx)
@@ -126,10 +179,18 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 			if !role.CreateCollection {
 				return deny("collection", "create", c.Id)
 			}
+			if pol.Enforced && !isAdmin && !pol.CanWriteCollection(resolveCollectionPath(c.Id, 0)) {
+				return deny("collection", "department", c.Id)
+			}
 			continue
 		}
-		if local.MTime < c.MTime && !role.UpdateCollection {
-			return deny("collection", "update", c.Id)
+		if local.MTime < c.MTime {
+			if !role.UpdateCollection {
+				return deny("collection", "update", c.Id)
+			}
+			if pol.Enforced && !isAdmin && (!pol.CanWriteCollection(resolveCollectionPath(local.Id, 0)) || !pol.CanWriteCollection(resolveCollectionPath(c.Id, 0))) {
+				return deny("collection", "department", c.Id)
+			}
 		}
 	}
 
@@ -138,6 +199,9 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 		if _, err := repository.GetAssignee(tx, ca.Id); err != nil {
 			if !role.AssignAsset {
 				return deny("collection_assignee", "create", ca.Id)
+			}
+			if pol.Enforced && !isAdmin && !pol.CanWriteCollection(resolveCollectionPath(ca.CollectionId, 0)) {
+				return deny("collection_assignee", "department", ca.Id)
 			}
 		}
 	}
@@ -149,10 +213,23 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 			if !role.CreateAsset {
 				return deny("asset", "create", a.Id)
 			}
+			if pol.Enforced && !isAdmin && !pol.CanWriteAsset(a.AssigneeId, assetTypeNames[a.AssetTypeId], resolveCollectionPath(a.CollectionId, 0), true) {
+				return deny("asset", "department", a.Id)
+			}
 			continue
 		}
 		if local.MTime >= a.MTime {
 			continue
+		}
+		if pol.Enforced && !isAdmin {
+			localColPath := resolveCollectionPath(local.CollectionId, 0)
+			nextColPath := resolveCollectionPath(a.CollectionId, 0)
+			if !pol.CanWriteAsset(local.AssigneeId, assetTypeNames[local.AssetTypeId], localColPath, false) {
+				return deny("asset", "department_or_lock", a.Id)
+			}
+			if !pol.CanWriteAsset(local.AssigneeId, assetTypeNames[a.AssetTypeId], nextColPath, false) {
+				return deny("asset", "department_or_lock", a.Id)
+			}
 		}
 		if assetMetadataChanged(local, a) && !role.UpdateAsset {
 			return deny("asset", "update", a.Id)
@@ -199,6 +276,21 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 			}
 			return deny("checkpoint", op, cp.Id)
 		}
+		if pol.Enforced && !isAdmin {
+			assetID := cp.AssetId
+			if assetID == "" && exists {
+				assetID = local.AssetId
+			}
+			targetAsset, found := assetsById[assetID]
+			isNewAsset := false
+			if !found {
+				targetAsset, found = mergedAssets[assetID]
+				isNewAsset = found
+			}
+			if !found || !pol.CanWriteAsset(targetAsset.AssigneeId, assetTypeNames[targetAsset.AssetTypeId], resolveCollectionPath(targetAsset.CollectionId, 0), isNewAsset) {
+				return deny("checkpoint", "department_or_lock", cp.Id)
+			}
+		}
 	}
 
 	// Asset / collection dependencies → ManageDependencies
@@ -206,15 +298,30 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 		if !role.ManageDependencies {
 			return deny("asset_dependency", "modify", d.Id)
 		}
+		if pol.Enforced && !isAdmin {
+			if targetAsset, ok := mergedAssets[d.AssetId]; !ok || !pol.AllowsDepartment(policy.ResolveAssetDepartment(assetTypeNames[targetAsset.AssetTypeId], resolveCollectionPath(targetAsset.CollectionId, 0))) {
+				return deny("asset_dependency", "department", d.Id)
+			}
+		}
 	}
 	for _, d := range data.CollectionDependencies {
 		if !role.ManageDependencies {
 			return deny("collection_dependency", "modify", d.Id)
 		}
+		if pol.Enforced && !isAdmin {
+			if targetAsset, ok := mergedAssets[d.AssetId]; !ok || !pol.AllowsDepartment(policy.ResolveAssetDepartment(assetTypeNames[targetAsset.AssetTypeId], resolveCollectionPath(targetAsset.CollectionId, 0))) {
+				return deny("collection_dependency", "department", d.Id)
+			}
+		}
 	}
 	for _, assignment := range data.AssetCheckpointTags {
 		if !role.ManageDependencies {
 			return deny("asset_checkpoint_tag", "modify", assignment.Id)
+		}
+		if pol.Enforced && !isAdmin && assignment.AssetId != "" {
+			if targetAsset, ok := mergedAssets[assignment.AssetId]; !ok || !pol.AllowsDepartment(policy.ResolveAssetDepartment(assetTypeNames[targetAsset.AssetTypeId], resolveCollectionPath(targetAsset.CollectionId, 0))) {
+				return deny("asset_checkpoint_tag", "department", assignment.Id)
+			}
 		}
 	}
 
@@ -275,6 +382,24 @@ func AuthorizeProjectDataWrite(tx *sqlx.Tx, callerUserId string, bypass bool, da
 	for _, t := range data.Tombs {
 		if err := authorizeTomb(role, isAdmin, t); err != nil {
 			return err
+		}
+		if pol.Enforced && !isAdmin && !pol.AllDepartments {
+			switch t.TableName {
+			case "asset":
+				if targetAsset, ok := assetsById[t.Id]; ok && !pol.CanWriteAsset(targetAsset.AssigneeId, assetTypeNames[targetAsset.AssetTypeId], resolveCollectionPath(targetAsset.CollectionId, 0), false) {
+					return deny("asset", "department", t.Id)
+				}
+			case "collection":
+				if !pol.CanWriteCollection(resolveCollectionPath(t.Id, 0)) {
+					return deny("collection", "department", t.Id)
+				}
+			case "asset_checkpoint":
+				if cp, ok := checkpointsById[t.Id]; ok {
+					if targetAsset, ok := assetsById[cp.AssetId]; ok && !pol.CanWriteAsset(targetAsset.AssigneeId, assetTypeNames[targetAsset.AssetTypeId], resolveCollectionPath(targetAsset.CollectionId, 0), false) {
+						return deny("checkpoint", "department", t.Id)
+					}
+				}
+			}
 		}
 	}
 

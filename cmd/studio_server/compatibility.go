@@ -11,7 +11,8 @@ import (
 type projectMux struct{ *http.ServeMux }
 
 func (m *projectMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
-	if strings.Contains(pattern, "{project}") {
+	// /bridge/ routes authenticate via shared secret and may bootstrap missing projects
+	if strings.Contains(pattern, "{project}") && !strings.Contains(pattern, " /bridge/") {
 		m.ServeMux.HandleFunc(pattern, projectAdmission(handler))
 		return
 	}

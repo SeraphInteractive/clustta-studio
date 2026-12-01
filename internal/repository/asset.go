@@ -12,6 +12,7 @@ import (
 	"clustta/internal/base_service"
 	"clustta/internal/error_service"
 	"clustta/internal/repository/models"
+	"clustta/internal/repository/policy"
 	"clustta/internal/utils"
 
 	"github.com/google/uuid"
@@ -1139,34 +1140,35 @@ func getAllCollectionAssets(collectionId string, allAssets []models.Asset, allCo
 }
 
 func GetUserAssets(tx *sqlx.Tx, userId string) ([]models.Asset, error) {
-	// Get all assets assigned to the user
-	assignedAssetIds := []string{}
-	query := "SELECT id FROM asset WHERE assignee_id = ? AND trashed = 0"
-	err := tx.Select(&assignedAssetIds, query, userId)
-	if err != nil {
-		return nil, err
-	}
+	return GetUserAssetsWithPolicy(tx, userId, policy.UserPolicy{UserId: userId, Enforced: false})
+}
 
-	// Get all assets id
-	allAssetsId := []string{}
-	query = `SELECT id FROM asset WHERE trashed = 0`
-	err = tx.Select(&allAssetsId, query)
-	if err != nil {
-		return nil, err
+func GetUserAssetsWithPolicy(tx *sqlx.Tx, userId string, pol policy.UserPolicy) ([]models.Asset, error) {
+	if pol.UserId == "" {
+		pol.UserId = userId
 	}
 
 	allAssetInfo := []models.Asset{}
-	query = `SELECT id, collection_id FROM asset WHERE trashed = 0`
-	err = tx.Select(&allAssetInfo, query)
+	query := `SELECT id, collection_id, collection_path, asset_type_name, assignee_id FROM full_asset WHERE trashed = 0`
+	err := tx.Select(&allAssetInfo, query)
 	if err != nil {
 		return nil, err
 	}
 
 	allCollectionInfo := []models.Collection{}
-	query = `SELECT id, parent_id FROM collection WHERE trashed = 0`
+	query = `SELECT id, parent_id, is_shared FROM collection WHERE trashed = 0`
 	err = tx.Select(&allCollectionInfo, query)
 	if err != nil {
 		return nil, err
+	}
+
+	sharedCollectionMap := make(map[string]bool)
+	sharedCollections := []string{}
+	for _, col := range allCollectionInfo {
+		if col.IsShared {
+			sharedCollections = append(sharedCollections, col.Id)
+			sharedCollectionMap[col.Id] = true
+		}
 	}
 
 	// All asset dependencies records
@@ -1192,17 +1194,27 @@ func GetUserAssets(tx *sqlx.Tx, userId string) ([]models.Asset, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	sharedCollections := []string{}
-	query = "select id from collection where is_shared = 1"
-	err = tx.Select(&sharedCollections, query)
-	if err != nil {
-		return nil, err
+	assignedCollectionSet := make(map[string]bool, len(assignedCollectionsIds))
+	for _, cid := range assignedCollectionsIds {
+		assignedCollectionSet[cid] = true
 	}
 
-	// process all user assets and their dependencies recursively
+	// collect primary assets visible to user before recursive dependency expansion
+	primaryAssetIds := map[string]struct{}{}
+	for _, a := range allAssetInfo {
+		if pol.Enforced {
+			if pol.CanReadAssetDirect(a.AssigneeId, a.AssetTypeName, a.CollectionPath, sharedCollectionMap[a.CollectionId] || assignedCollectionSet[a.CollectionId]) {
+				primaryAssetIds[a.Id] = struct{}{}
+			}
+			continue
+		}
+		if a.AssigneeId == userId {
+			primaryAssetIds[a.Id] = struct{}{}
+		}
+	}
+
 	dependencies := map[string]struct{}{}
-	for _, assetId := range assignedAssetIds {
+	for assetId := range primaryAssetIds {
 		dependencies[assetId] = struct{}{}
 		for _, dependency := range getAllDependencies(assetId, 0, allAssetDependencies) {
 			dependencies[dependency] = struct{}{}

@@ -70,6 +70,10 @@ func RequestLoggerMiddleware(next http.Handler) http.HandlerFunc {
 // and prevents a project from exposing a partial representation.
 func ProjectStorageMiddleware(next http.Handler) http.HandlerFunc {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/bridge/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		if len(parts) > 0 && parts[0] != "" {
 			projectPath, err := safeProjectPath(CONFIG.ProjectsDir, parts[0])
@@ -83,7 +87,7 @@ func ProjectStorageMiddleware(next http.Handler) http.HandlerFunc {
 					unlock := chunk_service.LockProjectRequest(projectPath)
 					defer unlock()
 				}
-				if !isConversionRoute && !chunk_service.StorageDirectoryAvailable() {
+				if !isConversionRoute && (!chunk_service.StorageDirectoryAvailable() || !chunk_service.ObjectStorageAvailable()) {
 					db, openErr := utils.OpenDb(projectPath)
 					if openErr == nil {
 						tx, beginErr := db.Beginx()
@@ -91,7 +95,8 @@ func ProjectStorageMiddleware(next http.Handler) http.HandlerFunc {
 							mode, modeErr := chunk_service.GetProjectStorageMode(tx)
 							tx.Rollback()
 							db.Close()
-							if modeErr == nil && mode == chunk_service.StorageModeDeflated {
+							if modeErr == nil && ((mode == chunk_service.StorageModeDeflated && !chunk_service.StorageDirectoryAvailable()) ||
+								(mode == chunk_service.StorageModeObjectStorage && !chunk_service.ObjectStorageAvailable())) {
 								http.Error(w, "Project storage is unavailable", http.StatusServiceUnavailable)
 								return
 							}
@@ -114,7 +119,7 @@ func ProjectStorageMiddleware(next http.Handler) http.HandlerFunc {
 // 	})
 // }
 
-func (s *APIServer) Run() error {
+func (s *APIServer) Handler() http.Handler {
 	router := &projectMux{http.NewServeMux()}
 
 	// Rate limiter for auth endpoints
@@ -209,6 +214,14 @@ func (s *APIServer) Run() error {
 	router.HandleFunc("DELETE /{project}/collaborators/{user_id}", RemoveProjectCollaboratorHandler)
 	router.HandleFunc("GET /{project}/collaborators", GetProjectCollaboratorsHandler)
 
+	// internal bridge endpoints for stairway backend sync
+	router.HandleFunc("POST /bridge/users/sync", BridgeSyncUserHandler)
+	router.HandleFunc("POST /bridge/users/{user_id}/connect-key", BridgeCreateConnectKeyHandler)
+	router.HandleFunc("POST /bridge/projects/{project}/bootstrap", BridgeBootstrapProjectHandler)
+	router.HandleFunc("POST /bridge/projects/{project}/shots/sync", BridgeSyncShotHandler)
+	router.HandleFunc("GET /bridge/projects/{project}/shots/{shot_id}/latest-checkpoint", BridgeLatestShotCheckpointHandler)
+	router.HandleFunc("POST /bridge/projects/{project}/shots/{shot_id}/qa", BridgeQaShotHandler)
+
 	// ============================================
 	// Studio Integrations (Kitsu, etc.)
 	// 4-segment shape under /studio/ avoids any collision with /{project}/... routes;
@@ -237,11 +250,13 @@ func (s *APIServer) Run() error {
 	handlerWithAuthentication := ApiTokenMiddleware(handlerWithStorage)
 	handlerWithSession := sessionManager.LoadAndSave(handlerWithAuthentication)
 	handlerWithRecovery := RecoveryMiddleware(handlerWithSession)
-	handlerWithLogging := RequestLoggerMiddleware(handlerWithRecovery)
+	return RequestLoggerMiddleware(handlerWithRecovery)
+}
 
+func (s *APIServer) Run() error {
 	server := http.Server{
 		Addr:         s.addr,
-		Handler:      handlerWithLogging,
+		Handler:      s.Handler(),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,

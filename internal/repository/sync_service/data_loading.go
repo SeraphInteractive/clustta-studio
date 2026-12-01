@@ -4,6 +4,7 @@ import (
 	"clustta/internal/base_service"
 	"clustta/internal/repository"
 	"clustta/internal/repository/models"
+	"clustta/internal/repository/policy"
 	"clustta/internal/repository/repositorypb"
 	"clustta/internal/utils"
 	"database/sql"
@@ -545,6 +546,10 @@ func LoadUserData(tx *sqlx.Tx, userId string) (ProjectData, error) {
 }
 
 func LoadUserDataPb(tx *sqlx.Tx, userId string) ([]byte, error) {
+	return LoadUserDataPbWithPolicy(tx, userId, policy.UserPolicy{UserId: userId, Enforced: false})
+}
+
+func LoadUserDataPbWithPolicy(tx *sqlx.Tx, userId string, pol policy.UserPolicy) ([]byte, error) {
 	user, err := repository.GetUser(tx, userId)
 	if err != nil {
 		return []byte{}, err
@@ -553,19 +558,19 @@ func LoadUserDataPb(tx *sqlx.Tx, userId string) ([]byte, error) {
 	if err != nil {
 		return []byte{}, err
 	}
+	if pol.UserId == "" {
+		pol.UserId = user.Id
+	}
+	allowAll := (!pol.Enforced && userRole.ViewAsset) || (pol.Enforced && pol.AllDepartments)
 
-	// assets, err := repository.GetUserAssets(tx, userId)
-	// if err != nil {
-	// 	return ProjectData{}, err
-	// }
 	assets := []models.Asset{}
-	if userRole.ViewAsset {
+	if allowAll {
 		assets, err = repository.GetAssets(tx, true)
 		if err != nil {
 			return []byte{}, err
 		}
 	} else {
-		assets, err = repository.GetUserAssets(tx, user.Id)
+		assets, err = repository.GetUserAssetsWithPolicy(tx, user.Id, pol)
 		if err != nil {
 			return []byte{}, err
 		}
@@ -668,7 +673,7 @@ func LoadUserDataPb(tx *sqlx.Tx, userId string) ([]byte, error) {
 
 	collections := []models.Collection{}
 	collectionAssignees := []models.CollectionAssignee{}
-	if userRole.ViewAsset {
+	if allowAll {
 		//TODO remove with trashed
 		collections, err = repository.GetCollections(tx, true)
 		if err != nil {
@@ -679,7 +684,7 @@ func LoadUserDataPb(tx *sqlx.Tx, userId string) ([]byte, error) {
 			return []byte{}, err
 		}
 	} else {
-		collections, err = repository.GetUserCollections(tx, assets, user.Id)
+		collections, err = repository.GetUserCollectionsWithPolicy(tx, assets, user.Id, pol)
 		if err != nil {
 			return []byte{}, err
 		}

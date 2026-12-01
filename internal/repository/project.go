@@ -169,7 +169,8 @@ func InitDB(projectPath string, studioName, workingDir, projectId string, user a
 		tx.Rollback()
 		return err
 	}
-	_, err = AddKnownUser(tx, user.Id, user.Email, user.Username, user.FirstName, user.LastName, role.Id, []byte{}, true)
+	// skip remote api.clustta.com avatar lookup when creating projects on studio server
+	_, err = AddKnownUser(tx, user.Id, user.Email, user.Username, user.FirstName, user.LastName, role.Id, []byte{}, !settings.IsServer())
 	if err != nil {
 		return err
 	}

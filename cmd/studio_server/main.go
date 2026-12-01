@@ -183,6 +183,16 @@ func startServer(serverType string) {
 	if err := chunk_service.ConfigureProjectStorage(CONFIG.StorageDir); err != nil {
 		log.Printf("Warning: Deflated storage unavailable: %v", err)
 	}
+	if err := chunk_service.ConfigureObjectStorage(chunk_service.ObjectStorageConfig{
+		Endpoint:        CONFIG.S3Endpoint,
+		Region:          CONFIG.S3Region,
+		Bucket:          CONFIG.S3Bucket,
+		AccessKeyID:     CONFIG.S3AccessKeyID,
+		SecretAccessKey: CONFIG.S3SecretAccessKey,
+		ForcePathStyle:  CONFIG.S3ForcePathStyle,
+	}); err != nil {
+		log.Printf("Warning: Object storage unavailable: %v", err)
+	}
 
 	// Set private mode globals for internal packages
 	constants.PrivateMode = CONFIG.Private
@@ -193,9 +203,11 @@ func startServer(serverType string) {
 		log.Fatalf("Failed to initialize studio users database: %v", err)
 	}
 
-	// Create default admin user if no users exist
-	if err := createDefaultAdmin(CONFIG.StudioUsersDB); err != nil {
-		log.Printf("Warning: Could not create default admin: %v", err)
+	// skip hardcoded admin/password seed when managed externally by Stairway bridge
+	if !CONFIG.DisableDefaultAdmin && strings.TrimSpace(CONFIG.StairwayBridgeSecret) == "" {
+		if err := createDefaultAdmin(CONFIG.StudioUsersDB); err != nil {
+			log.Printf("Warning: Could not create default admin: %v", err)
+		}
 	}
 
 	// Only register with global server if not in private mode

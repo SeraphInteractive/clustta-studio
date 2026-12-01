@@ -4,6 +4,7 @@ import (
 	"clustta/internal/error_service"
 	"clustta/internal/repository"
 	"clustta/internal/repository/models"
+	"clustta/internal/repository/policy"
 	"clustta/internal/utils"
 	"encoding/json"
 	"errors"
@@ -92,6 +93,10 @@ type CollectionTypeResponse struct {
 }
 
 func ApplyAssets(tx *sqlx.Tx, actorId string, req AssetRequest) (AssetResponse, error) {
+	return ApplyAssetsWithPolicy(tx, actorId, req, policy.UserPolicy{UserId: actorId, Enforced: false})
+}
+
+func ApplyAssetsWithPolicy(tx *sqlx.Tx, actorId string, req AssetRequest, pol policy.UserPolicy) (AssetResponse, error) {
 	if len(req.Assets) == 0 {
 		return AssetResponse{}, fmt.Errorf("assets array is required")
 	}
@@ -99,12 +104,33 @@ func ApplyAssets(tx *sqlx.Tx, actorId string, req AssetRequest) (AssetResponse, 
 	if err != nil {
 		return AssetResponse{}, ErrForbidden
 	}
+	if pol.UserId == "" {
+		pol.UserId = actorId
+	}
 	for _, p := range req.Assets {
 		if p.Id == "" {
 			return AssetResponse{}, fmt.Errorf("asset id is required")
 		}
-		if _, err = repository.GetSimpleAsset(tx, p.Id); err != nil {
+		existing, err := repository.GetSimpleAsset(tx, p.Id)
+		if err != nil {
 			return AssetResponse{}, err
+		}
+		if pol.Enforced && actor.Role.Name != "admin" {
+			at, _ := repository.GetAssetType(tx, existing.AssetTypeId)
+			var colPath string
+			_ = tx.Get(&colPath, "SELECT collection_path FROM collection WHERE id = ?", existing.CollectionId)
+			if !pol.CanWriteAsset(existing.AssigneeId, at.Name, colPath, false) {
+				return AssetResponse{}, ErrForbidden
+			}
+			if p.AssetTypeId != nil {
+				nextAt, err := repository.GetAssetType(tx, *p.AssetTypeId)
+				if err != nil {
+					return AssetResponse{}, err
+				}
+				if !pol.AllowsDepartment(policy.ResolveAssetDepartment(nextAt.Name, colPath)) {
+					return AssetResponse{}, ErrForbidden
+				}
+			}
 		}
 		if p.StatusId != nil && !actor.Role.ChangeStatus {
 			return AssetResponse{}, ErrForbidden
@@ -180,6 +206,10 @@ func ApplyAssets(tx *sqlx.Tx, actorId string, req AssetRequest) (AssetResponse, 
 	return out, err
 }
 func ApplyCollections(tx *sqlx.Tx, actorId string, req CollectionRequest) (CollectionResponse, error) {
+	return ApplyCollectionsWithPolicy(tx, actorId, req, policy.UserPolicy{UserId: actorId, Enforced: false})
+}
+
+func ApplyCollectionsWithPolicy(tx *sqlx.Tx, actorId string, req CollectionRequest, pol policy.UserPolicy) (CollectionResponse, error) {
 	if len(req.Collections) == 0 {
 		return CollectionResponse{}, fmt.Errorf("collections array is required")
 	}
@@ -188,12 +218,15 @@ func ApplyCollections(tx *sqlx.Tx, actorId string, req CollectionRequest) (Colle
 		return CollectionResponse{}, ErrForbidden
 	}
 	for _, p := range req.Collections {
-		var n int
+		var colPath string
 		if p.Id == "" {
 			return CollectionResponse{}, fmt.Errorf("collection id is required")
 		}
-		if err = tx.Get(&n, "SELECT COUNT(*) FROM collection WHERE id=? AND trashed=0", p.Id); err != nil || n == 0 {
+		if err = tx.Get(&colPath, "SELECT collection_path FROM collection WHERE id=? AND trashed=0", p.Id); err != nil {
 			return CollectionResponse{}, fmt.Errorf("collection_not_found: %s", p.Id)
+		}
+		if pol.Enforced && actor.Role.Name != "admin" && !pol.CanWriteCollection(colPath) {
+			return CollectionResponse{}, ErrForbidden
 		}
 		if p.CollectionTypeId != nil {
 			if _, err = repository.GetCollectionType(tx, *p.CollectionTypeId); err != nil {

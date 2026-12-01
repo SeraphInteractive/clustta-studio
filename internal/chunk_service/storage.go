@@ -1,6 +1,7 @@
 package chunk_service
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -22,6 +23,7 @@ const (
 var (
 	storageConfigMu sync.RWMutex
 	storageRoot     string
+	objectClient    *objectStore
 )
 
 // ConfigureProjectStorage validates and stores the Studio-wide storage root.
@@ -64,13 +66,16 @@ func StorageDirectoryAvailable() bool {
 }
 
 func SupportedStorageModes() []string {
-	return []string{StorageModeCompact, StorageModeDeflated}
+	return []string{StorageModeCompact, StorageModeDeflated, StorageModeObjectStorage}
 }
 
 func AvailableStorageModes() []string {
 	modes := []string{StorageModeCompact}
 	if StorageDirectoryAvailable() {
 		modes = append(modes, StorageModeDeflated)
+	}
+	if ObjectStorageAvailable() {
+		modes = append(modes, StorageModeObjectStorage)
 	}
 	return modes
 }
@@ -85,7 +90,10 @@ func ValidateStorageMode(mode string) error {
 		}
 		return nil
 	case StorageModeObjectStorage:
-		return errors.New("object storage is not implemented")
+		if !ObjectStorageAvailable() {
+			return errors.New("object storage is not configured")
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported storage mode %q", mode)
 	}
@@ -161,20 +169,67 @@ func deflatedChunkPath(tx *sqlx.Tx, hash string) (string, string, error) {
 	return filepath.Join(root, key), filepath.ToSlash(key), nil
 }
 
+func objectChunkKey(tx *sqlx.Tx, hash string) (string, error) {
+	if err := validateChunkHash(hash); err != nil {
+		return "", err
+	}
+	id, err := projectID(tx)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join([]string{id, "chunks", hash[:2], hash[2:4], hash}, "/"), nil
+}
+
+func objectProjectPrefix(tx *sqlx.Tx) (string, error) {
+	id, err := projectID(tx)
+	if err != nil {
+		return "", err
+	}
+	return id + "/chunks/", nil
+}
+
 // StoreChunk stores compressed chunk bytes using the project's selected mode.
 func StoreChunk(tx *sqlx.Tx, hash string, data []byte, size int) error {
 	mode, err := GetProjectStorageMode(tx)
 	if err != nil {
 		return err
 	}
-	if mode == StorageModeCompact {
+	switch mode {
+	case StorageModeCompact:
 		return storeCompactChunk(tx, hash, data, size)
-	}
-	if mode != StorageModeDeflated {
+	case StorageModeDeflated:
+		return storeDeflatedChunk(tx, hash, data, size)
+	case StorageModeObjectStorage:
+		return storeObjectChunk(tx, hash, data, size)
+	default:
 		return fmt.Errorf("storage mode %q is not available", mode)
 	}
+}
 
-	return storeDeflatedChunk(tx, hash, data, size)
+func storeObjectChunk(tx *sqlx.Tx, hash string, data []byte, size int) error {
+	var existing int
+	if err := tx.Get(&existing, "SELECT COUNT(*) FROM chunk_ref WHERE hash = ?", hash); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return nil
+	}
+	store, err := currentObjectStore()
+	if err != nil {
+		return err
+	}
+	key, err := objectChunkKey(tx, hash)
+	if err != nil {
+		return err
+	}
+	if err := store.putObject(context.Background(), key, data); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+		INSERT OR IGNORE INTO chunk_ref (hash, storage_key, size, created_at)
+		VALUES (?, ?, ?, unixepoch())
+	`, hash, key, size)
+	return err
 }
 
 func storeCompactChunk(tx *sqlx.Tx, hash string, data []byte, size int) error {
@@ -255,15 +310,19 @@ func ReadChunk(tx *sqlx.Tx, hash string) ([]byte, error) {
 		err = tx.Get(&data, "SELECT data FROM chunk WHERE hash = ?", hash)
 		return data, err
 	}
-	if mode != StorageModeDeflated {
+	if mode != StorageModeDeflated && mode != StorageModeObjectStorage {
 		return nil, fmt.Errorf("storage mode %q is not available", mode)
 	}
-	var count int
-	if err := tx.Get(&count, "SELECT COUNT(*) FROM chunk_ref WHERE hash = ?", hash); err != nil {
+	var storageKey string
+	if err := tx.Get(&storageKey, "SELECT storage_key FROM chunk_ref WHERE hash = ?", hash); err != nil {
 		return nil, err
 	}
-	if count == 0 {
-		return nil, sql.ErrNoRows
+	if mode == StorageModeObjectStorage {
+		store, err := currentObjectStore()
+		if err != nil {
+			return nil, err
+		}
+		return store.getObject(context.Background(), storageKey)
 	}
 	path, _, err := deflatedChunkPath(tx, hash)
 	if err != nil {
@@ -278,7 +337,7 @@ func chunkExistsInStore(tx *sqlx.Tx, hash string) (bool, error) {
 		return false, err
 	}
 	table := "chunk"
-	if mode == StorageModeDeflated {
+	if mode == StorageModeDeflated || mode == StorageModeObjectStorage {
 		table = "chunk_ref"
 	} else if mode != StorageModeCompact {
 		return false, fmt.Errorf("storage mode %q is not available", mode)
@@ -287,7 +346,7 @@ func chunkExistsInStore(tx *sqlx.Tx, hash string) (bool, error) {
 	if err := tx.Get(&count, "SELECT COUNT(*) FROM "+table+" WHERE hash = ?", hash); err != nil {
 		return false, err
 	}
-	if count == 0 || mode == StorageModeCompact {
+	if count == 0 || mode == StorageModeCompact || mode == StorageModeObjectStorage {
 		return count > 0, nil
 	}
 	path, _, err := deflatedChunkPath(tx, hash)
@@ -309,7 +368,7 @@ func chunkInfoFromStore(tx *sqlx.Tx, hash string) (ChunkInfo, error) {
 	var info ChunkInfo
 	if mode == StorageModeCompact {
 		err = tx.Get(&info, "SELECT hash, size FROM chunk WHERE hash = ?", hash)
-	} else if mode == StorageModeDeflated {
+	} else if mode == StorageModeDeflated || mode == StorageModeObjectStorage {
 		err = tx.Get(&info, "SELECT hash, size FROM chunk_ref WHERE hash = ?", hash)
 	} else {
 		err = fmt.Errorf("storage mode %q is not available", mode)
@@ -321,6 +380,17 @@ func DeleteProjectStorage(tx *sqlx.Tx) error {
 	mode, err := GetProjectStorageMode(tx)
 	if err != nil || mode == StorageModeCompact {
 		return err
+	}
+	if mode == StorageModeObjectStorage {
+		store, err := currentObjectStore()
+		if err != nil {
+			return err
+		}
+		prefix, err := objectProjectPrefix(tx)
+		if err != nil {
+			return err
+		}
+		return store.deletePrefix(context.Background(), prefix)
 	}
 	if mode != StorageModeDeflated {
 		return fmt.Errorf("storage mode %q is not available", mode)

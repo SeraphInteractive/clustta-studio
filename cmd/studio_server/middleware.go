@@ -4,6 +4,7 @@ import (
 	"clustta/internal/constants"
 	"clustta/internal/server/api_token_service"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log"
@@ -19,10 +20,41 @@ type contextKey string
 const apiTokenContextKey contextKey = "api_token"
 const apiUserContextKey contextKey = "api_user"
 
+func authorizeBridgeRequest(r *http.Request) bool {
+	secret := strings.TrimSpace(CONFIG.StairwayBridgeSecret)
+	if secret == "" {
+		return false
+	}
+	candidate := strings.TrimSpace(r.Header.Get("X-Stairway-Bridge-Secret"))
+	if candidate == "" {
+		authHeader := r.Header.Get("Authorization")
+		if strings.HasPrefix(authHeader, "Bridge ") {
+			candidate = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bridge "))
+		}
+	}
+	if len(candidate) != len(secret) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(secret)) == 1
+}
+
 func ApiTokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("UserData")
 		r.Header.Del("UserId")
+
+		if strings.HasPrefix(r.URL.Path, "/bridge/") {
+			if r.Method == http.MethodOptions {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if !authorizeBridgeRequest(r) {
+				http.Error(w, `{"error": "Unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
 
 		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
@@ -47,7 +79,7 @@ func isPublicRequest(r *http.Request) bool {
 	if r.Method == http.MethodOptions {
 		return true
 	}
-	if r.Method == http.MethodPost && (r.URL.Path == "/auth/register" || r.URL.Path == "/auth/login") {
+	if r.Method == http.MethodPost && (r.URL.Path == "/auth/login" || (r.URL.Path == "/auth/register" && CONFIG.AllowPublicRegister)) {
 		return true
 	}
 	if r.Method != http.MethodGet {
